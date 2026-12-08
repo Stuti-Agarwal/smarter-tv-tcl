@@ -9,23 +9,36 @@ Turning a **TCL 55" Q77L (Google TV)** into an ad-free, private, voice-driven ho
 1. **No ads or suggestions** on the home screen.
 2. **Stop telemetry** to TCL, Samba TV and ad networks.
 3. **Alarm clock**: screen off until the alarm fires, then show the time and today's schedule.
-4. **Voice handoff**: press the remote's mic button and talk to the home Claude session (grocery lists, tasks, etc.).
+4. **Voice handoff**: press the remote's mic button and talk to Claude (grocery lists, tasks, etc.).
+5. **Notion + calendar connected**: Claude reads and writes Notion (grocery list, tasks) and the calendar.
+6. **Briefings**: tell me about upcoming meetings and new messages from my roommates.
+7. **No second home device**: the TV is the only device at home. No always-on Mac, Pi or server.
 
 All changes must be reversible: no root, no flashing, apps disabled per user, never deleted.
 
 ## Architecture
 
 ```
- ┌──────────── TV (Google TV) ─────────────┐        ┌──── Home machine (always on) ────┐
- │ Clean launcher (ad-free home)           │        │ Claude session (Agent SDK / CC)  │
- │ Alarm + schedule screen                 │◄──────►│ Whisper (local speech-to-text)   │
- │ Voice client (mic button remapped)      │  LAN   │ Scheduler: wakes TV at alarm time│
- └─────────────────────────────────────────┘        │ ADB over Wi-Fi to the TV         │
-                                                    └──────────────────────────────────┘
-                 DNS ─► NextDNS with smart-TV blocklist
+ ┌──────────────── TV (Google TV) ─────────────────┐            ┌──── Cloud APIs ─────┐
+ │ Clean launcher (ad-free home)                   │   HTTPS    │ Claude API          │
+ │ "Smarter TV" app:                               │───────────►│ Notion API          │
+ │   • alarm (AlarmManager) + schedule screen      │            │ Google Calendar API │
+ │   • voice: on-device speech-to-text → Claude    │            │ Roommate chat API   │
+ │   • tool calls: Notion, Calendar, messages      │            └─────────────────────┘
+ │   • briefings: meetings + roommate messages     │
+ └─────────────────────────────────────────────────┘
+                 DNS ─► NextDNS with smart-TV blocklist (allowlist the APIs above)
 ```
 
-Claude does **not** run on the TV. The TV has ~2–3 GB RAM, sleeps, and is the device we are trying to keep quiet. It is a thin client; the home machine does the thinking.
+**The Claude session runs on the TV.** The app runs a foreground service that holds the session: conversation history, memory (a local notes file), the schedule, and the tool executors. It runs an agent loop against the Claude API: the model's thinking happens in Anthropic's cloud (no TV can run the model itself), but everything else, including every tool call to Notion, Calendar and messages, runs on the TV. No home server needed.
+
+The TV is always plugged in, so the service stays alive 24/7 with a partial wake lock while the screen is off.
+
+Option for later: Claude Code itself in Termux on the TV, as a second, more general session. Not the default, because 2–3 GB RAM is tight and the built-in session already covers the goals.
+
+Speech-to-text uses Android's **on-device** recognizer (`SpeechRecognizer.createOnDeviceSpeechRecognizer`, Android 13+), so raw audio doesn't leave the TV; only the text goes to Claude.
+
+Secrets (Claude API key, Notion integration token, Calendar OAuth token) are stored in the app's private storage (Android Keystore), never in this repo. Use a Claude API key with a monthly spend limit.
 
 ## Phase 1: Debloat (ADB over Wi-Fi, no root)
 
@@ -67,31 +80,52 @@ Install an ad-free launcher (FLauncher or Projectivy to start; later a custom on
 
 ## Phase 4: Alarm clock
 
-- **Primary:** TV in standby with **Network standby** on. At alarm time, the home machine runs `adb shell input keyevent KEYCODE_WAKEUP` and launches the alarm activity (clock, sound, today's schedule). Dismiss/snooze with the remote.
-- **Fallback** (if the TV drops off Wi-Fi in deep standby): keep the TV on with TCL's screen-off mode; the alarm turns the screen back on. Uses a bit more power.
-- **Schedule:** the alarm screen reads the calendar through a private calendar feed link (Google or iCloud).
+The TV is always plugged in, so the system stays running with only the picture off:
+
+- **Plan A (default):** screen off, system on (TCL's screen-off mode / `KEYCODE_SLEEP` to picture-off where supported). The session service keeps running, so the alarm, briefings and message checks all work at night. The panel backlight is the main power draw, so this costs only a few watts.
+- At alarm time `AlarmManager.setAlarmClock()` fires, the app turns the screen on and shows the alarm screen (clock, sound, today's schedule, briefing).
+- **Plan B** (if this firmware kills background apps when the picture is off): fall back to full standby and test whether `setAlarmClock()` still wakes it.
 - Alarm time: fixed, or relative to the first calendar event (TBD).
+- Dismiss/snooze with the remote.
 
 ## Phase 5: Voice to Claude
 
-- Remap the remote's Assistant/mic button to the voice client app (Button Mapper or our own accessibility service).
-- The app records audio and sends it to the home machine over the LAN.
-- The home machine transcribes it **locally with Whisper** (Android's built-in speech-to-text would send audio to Google), passes the text to the Claude session, and returns the reply to show and speak on the TV.
-- The Claude session owns the tools: grocery list, tasks, calendar, etc.
+- Remap the remote's Assistant/mic button to the app (Button Mapper or the app's own accessibility service).
+- On-device speech-to-text → text to the Claude API with tools → reply shown on screen and spoken with Android text-to-speech.
+- Example: "add eggs and oat milk to the grocery list" → Claude calls `notion_append_to_list`.
+
+## Phase 6: Connections (tools Claude can call)
+
+| Tool | Service | Access |
+|---|---|---|
+| `calendar_list_events`, `calendar_create_event` | Google Calendar API | OAuth (device-code flow, sign-in done once on the phone) |
+| `notion_query`, `notion_append_to_list`, `notion_create_page` | Notion API | Internal integration token, shared only with the grocery/tasks pages |
+| `roommate_messages_unread`, `roommate_send` | TBD: depends on the app the roommates use | see open questions |
+
+Notes on roommate messages: WhatsApp and iMessage have no personal API, so they can't be read from the TV without a second device. Slack, Discord, Telegram (bot in a group chat) and Google Chat all work. A shared Notion page ("House board") also works with no extra app.
+
+## Phase 7: Briefings
+
+- **Morning** (on alarm): today's meetings, first meeting time and link, unread roommate messages, grocery list length.
+- **Before meetings:** a screen banner 10 minutes before each meeting, shown even while something is playing (overlay permission).
+- **New roommate message:** the app polls every few minutes while the TV is on and shows a banner; silent while the screen is off, summarized on the next wake.
 
 ## Open questions
 
 - [ ] Confirm the TV says "Google TV" in Settings → System → About (assumed from the sibling 55Q77K).
-- [ ] Where does the home Claude session run, and how is it reached today?
-- [ ] Google or iCloud calendar?
+- [ ] Which app do the roommates message on? (WhatsApp/iMessage can't be read without a second device)
+- [ ] Google or iCloud calendar? (iCloud is read-only via a private feed link)
+- [ ] Which Notion pages: grocery list, tasks, anything else?
 - [ ] Alarm time: fixed or based on the calendar?
-- [ ] Does the TV stay reachable over Wi-Fi in standby? (decides Phase 4 primary vs fallback)
+- [ ] Does the session service survive overnight with the picture off? (decides Phase 4 plan A vs B)
 
 ## Risks
 
 - Disabling the wrong package can break input, remote or boot to a black screen. Always snapshot first and change one package at a time.
 - Firmware updates may re-enable apps; re-run the debloat script after updates.
-- A factory reset restores everything.
+- A factory reset restores everything (and wipes the app's tokens).
+- The TV holds the Claude key and Notion/Calendar tokens: scope them narrowly, set a spend limit, revoke if the TV is sold or reset.
+- The Claude, Notion and Calendar domains must stay allowed in NextDNS.
 
 ## Prior art
 
